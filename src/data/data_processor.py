@@ -28,7 +28,7 @@ class DataProcessor:
         if method == 'interpolate':
             df = df.interpolate(method='linear', limit_direction='both')
         elif method == 'forward_fill':
-            df = df.fillna(method='ffill').fillna(method='bfill')
+            df = df.ffill().bfill()
         elif method == 'mean':
             df = df.fillna(df.mean())
         elif method == 'drop':
@@ -53,20 +53,105 @@ class DataProcessor:
     def detect_outliers_iqr(
         self,
         data: Union[pd.DataFrame, np.ndarray],
-        factor: float = 1.5
+        factor: float = 1.5,
+        robust: bool = True,
+        max_iterations: int = 3
+    ) -> np.ndarray:
+        if isinstance(data, pd.DataFrame):
+            numeric_cols = data.select_dtypes(include=[np.number]).columns
+            original_data = data.copy()
+            data = data[numeric_cols].values
+            is_dataframe = True
+        else:
+            original_data = None
+            is_dataframe = False
+        
+        if robust:
+            outliers = self._detect_outliers_iqr_robust(
+                data, factor, max_iterations
+            )
+        else:
+            Q1 = np.percentile(data, 25, axis=0)
+            Q3 = np.percentile(data, 75, axis=0)
+            IQR = Q3 - Q1
+            
+            lower_bound = Q1 - factor * IQR
+            upper_bound = Q3 + factor * IQR
+            
+            outliers = (data < lower_bound) | (data > upper_bound)
+        
+        return outliers
+
+    def _detect_outliers_iqr_robust(
+        self,
+        data: np.ndarray,
+        factor: float = 1.5,
+        max_iterations: int = 3
+    ) -> np.ndarray:
+        n_samples, n_features = data.shape
+        outliers = np.zeros((n_samples, n_features), dtype=bool)
+        
+        for feature_idx in range(n_features):
+            feature_data = data[:, feature_idx].copy()
+            current_mask = np.zeros(n_samples, dtype=bool)
+            
+            for iteration in range(max_iterations):
+                clean_data = feature_data[~current_mask]
+                
+                if len(clean_data) < 4:
+                    break
+                
+                Q1 = np.percentile(clean_data, 25)
+                Q3 = np.percentile(clean_data, 75)
+                IQR = Q3 - Q1
+                
+                if IQR == 0:
+                    median_val = np.median(clean_data)
+                    mad = np.median(np.abs(clean_data - median_val))
+                    
+                    if mad > 0:
+                        modified_z_scores = 0.6745 * \
+                            np.abs(feature_data - median_val) / mad
+                        current_mask = modified_z_scores > 3.5
+                    break
+                
+                lower_bound = Q1 - factor * IQR
+                upper_bound = Q3 + factor * IQR
+                
+                new_outliers = (feature_data < lower_bound) | \
+                              (feature_data > upper_bound)
+                
+                if iteration > 0 and np.array_equal(new_outliers, current_mask):
+                    break
+                
+                current_mask = new_outliers
+            
+            outliers[:, feature_idx] = current_mask
+        
+        return outliers
+
+    def detect_outliers_mad(
+        self,
+        data: Union[pd.DataFrame, np.ndarray],
+        threshold: float = 3.5
     ) -> np.ndarray:
         if isinstance(data, pd.DataFrame):
             numeric_cols = data.select_dtypes(include=[np.number]).columns
             data = data[numeric_cols].values
         
-        Q1 = np.percentile(data, 25, axis=0)
-        Q3 = np.percentile(data, 75, axis=0)
-        IQR = Q3 - Q1
+        n_samples, n_features = data.shape
+        outliers = np.zeros((n_samples, n_features), dtype=bool)
         
-        lower_bound = Q1 - factor * IQR
-        upper_bound = Q3 + factor * IQR
-        
-        outliers = (data < lower_bound) | (data > upper_bound)
+        for feature_idx in range(n_features):
+            feature_data = data[:, feature_idx]
+            median_val = np.median(feature_data)
+            mad = np.median(np.abs(feature_data - median_val))
+            
+            if mad > 0:
+                modified_z_scores = 0.6745 * np.abs(feature_data - median_val) / mad
+                outliers[:, feature_idx] = modified_z_scores > threshold
+            else:
+                outliers[:, feature_idx] = np.zeros(n_samples, dtype=bool)
         
         return outliers
 
@@ -74,12 +159,17 @@ class DataProcessor:
         self,
         df: pd.DataFrame,
         method: str = 'clip',
-        detection_method: str = 'zscore'
+        detection_method: str = 'zscore',
+        robust: bool = True
     ) -> pd.DataFrame:
         if detection_method == 'zscore':
             outlier_mask = self.detect_outliers_zscore(df)
+        elif detection_method == 'iqr':
+            outlier_mask = self.detect_outliers_iqr(df, robust=robust)
+        elif detection_method == 'mad':
+            outlier_mask = self.detect_outliers_mad(df)
         else:
-            outlier_mask = self.detect_outliers_iqr(df)
+            raise ValueError(f"未知的异常值检测方法: {detection_method}")
         
         numeric_cols = df.select_dtypes(include=[np.number]).columns
         
