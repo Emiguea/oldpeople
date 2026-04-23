@@ -201,6 +201,69 @@ class DataProcessor:
         
         return df
 
+    def _validate_and_adjust_frequency(
+        self,
+        cutoff_freq: float,
+        filter_type: str = 'low',
+        low_cutoff: Optional[float] = None,
+        high_cutoff: Optional[float] = None
+    ) -> Tuple[float, Optional[float], bool]:
+        nyquist = 0.5 * self.sampling_rate
+        safety_margin = 0.95
+        min_normalized_freq = 0.01
+        adjusted = False
+        
+        if filter_type in ['low', 'high']:
+            if cutoff_freq <= 0:
+                print(f"[WARNING] Invalid cutoff frequency {cutoff_freq} Hz (<= 0), "
+                      f"adjusted to {min_normalized_freq * nyquist:.2f} Hz")
+                cutoff_freq = min_normalized_freq * nyquist
+                adjusted = True
+            
+            if cutoff_freq >= nyquist:
+                safe_max = nyquist * safety_margin
+                print(f"[WARNING] Cutoff frequency {cutoff_freq} Hz >= Nyquist ({nyquist:.1f} Hz), "
+                      f"adjusted to {safe_max:.2f} Hz")
+                cutoff_freq = safe_max
+                adjusted = True
+            
+            return cutoff_freq, None, adjusted
+        
+        elif filter_type == 'band':
+            if low_cutoff is None or high_cutoff is None:
+                raise ValueError("Bandpass filter requires both low_cutoff and high_cutoff")
+            
+            if low_cutoff <= 0:
+                print(f"[WARNING] Invalid low cutoff frequency {low_cutoff} Hz (<= 0), "
+                      f"adjusted to {min_normalized_freq * nyquist:.2f} Hz")
+                low_cutoff = min_normalized_freq * nyquist
+                adjusted = True
+            
+            if high_cutoff >= nyquist:
+                safe_max = nyquist * safety_margin
+                print(f"[WARNING] High cutoff frequency {high_cutoff} Hz >= Nyquist ({nyquist:.1f} Hz), "
+                      f"adjusted to {safe_max:.2f} Hz")
+                high_cutoff = safe_max
+                adjusted = True
+            
+            if low_cutoff >= high_cutoff:
+                mid = (low_cutoff + high_cutoff) / 2
+                safe_range = (nyquist * safety_margin - min_normalized_freq * nyquist) / 2
+                new_low = mid - safe_range * 0.9
+                new_high = mid + safe_range * 0.9
+                
+                if new_low <= 0:
+                    new_low = min_normalized_freq * nyquist
+                    new_high = new_low + safe_range * 1.8
+                
+                print(f"[WARNING] Low cutoff ({low_cutoff:.2f} Hz) >= High cutoff ({high_cutoff:.2f} Hz), "
+                      f"auto-adjusted to [{new_low:.2f}, {new_high:.2f}] Hz")
+                low_cutoff = new_low
+                high_cutoff = new_high
+                adjusted = True
+            
+            return low_cutoff, high_cutoff, adjusted
+
     def apply_lowpass_filter(
         self,
         data: np.ndarray,
@@ -208,9 +271,20 @@ class DataProcessor:
         order: int = 4
     ) -> np.ndarray:
         nyquist = 0.5 * self.sampling_rate
+        
+        cutoff_freq, _, adjusted = self._validate_and_adjust_frequency(
+            cutoff_freq, filter_type='low'
+        )
+        
         normal_cutoff = cutoff_freq / nyquist
-        b, a = signal.butter(order, normal_cutoff, btype='low', analog=False)
-        filtered_data = signal.filtfilt(b, a, data, axis=0)
+        
+        try:
+            b, a = signal.butter(order, normal_cutoff, btype='low', analog=False)
+            filtered_data = signal.filtfilt(b, a, data, axis=0)
+        except Exception as e:
+            print(f"[WARNING] Lowpass filter failed (cutoff={cutoff_freq}, order={order}): {e}")
+            print("   Falling back to moving average filter...")
+            filtered_data = self.apply_moving_average(data, window_size=min(order * 2 + 1, len(data) // 10))
         
         return filtered_data
 
@@ -221,9 +295,20 @@ class DataProcessor:
         order: int = 4
     ) -> np.ndarray:
         nyquist = 0.5 * self.sampling_rate
+        
+        cutoff_freq, _, adjusted = self._validate_and_adjust_frequency(
+            cutoff_freq, filter_type='high'
+        )
+        
         normal_cutoff = cutoff_freq / nyquist
-        b, a = signal.butter(order, normal_cutoff, btype='high', analog=False)
-        filtered_data = signal.filtfilt(b, a, data, axis=0)
+        
+        try:
+            b, a = signal.butter(order, normal_cutoff, btype='high', analog=False)
+            filtered_data = signal.filtfilt(b, a, data, axis=0)
+        except Exception as e:
+            print(f"[WARNING] Highpass filter failed (cutoff={cutoff_freq}, order={order}): {e}")
+            print("   Returning original data...")
+            filtered_data = data.copy()
         
         return filtered_data
 
@@ -235,10 +320,23 @@ class DataProcessor:
         order: int = 4
     ) -> np.ndarray:
         nyquist = 0.5 * self.sampling_rate
+        
+        low_cutoff, high_cutoff, adjusted = self._validate_and_adjust_frequency(
+            0, filter_type='band',
+            low_cutoff=low_cutoff,
+            high_cutoff=high_cutoff
+        )
+        
         low = low_cutoff / nyquist
         high = high_cutoff / nyquist
-        b, a = signal.butter(order, [low, high], btype='band', analog=False)
-        filtered_data = signal.filtfilt(b, a, data, axis=0)
+        
+        try:
+            b, a = signal.butter(order, [low, high], btype='band', analog=False)
+            filtered_data = signal.filtfilt(b, a, data, axis=0)
+        except Exception as e:
+            print(f"[WARNING] Bandpass filter failed (range=[{low_cutoff}, {high_cutoff}], order={order}): {e}")
+            print("   Falling back to lowpass filter...")
+            filtered_data = self.apply_lowpass_filter(data, cutoff_freq=high_cutoff, order=order)
         
         return filtered_data
 
